@@ -1,9 +1,12 @@
 import base64
+import json
 import math
+import os
 import re
 import time
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 from typing import List, Dict, Any
 
 from fastapi import FastAPI
@@ -11,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="AegisLLM Firewall API", version="2.5.0")
+app = FastAPI(title="AegisLLM Firewall API", version="2.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,6 +23,139 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# --- Geniffy Persistent Threat Memory Layer ---
+class GeniffyMemoryLayer:
+    """
+    Wraps Geniffy persistent memory with briefing() before inspection.
+    Uses the official Geniffy SDK when installed and GENIFFY_API_KEY is set,
+    otherwise persists threat signatures to geniffy_memory.json so demos work offline.
+    """
+
+    def __init__(self, store_path: str = "geniffy_memory.json"):
+        self.store_path = Path(store_path)
+        self.api_key = os.getenv("GENIFFY_API_KEY", "").strip()
+        self.client = None
+        self.mode = "local-fallback"
+
+        if self.api_key:
+            try:
+                import geniffy  # type: ignore
+
+                self.client = geniffy.Client(api_key=self.api_key)
+                self.mode = "geniffy-cloud"
+            except Exception:
+                self.client = None
+                self.mode = "local-fallback"
+
+        self.records: List[Dict[str, Any]] = self._load_local()
+
+    def _load_local(self) -> List[Dict[str, Any]]:
+        if self.store_path.exists():
+            try:
+                data = json.loads(self.store_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+            except Exception:
+                pass
+        return []
+
+    def _save_local(self) -> None:
+        try:
+            self.store_path.write_text(json.dumps(self.records, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def briefing(self, normalized_prompt: str, session_id: str = "default") -> Dict[str, Any]:
+        """Recall past blocked signatures and compute a memory-based risk boost."""
+        tokens = set(re.findall(r"\b[a-z]{3,}\b", normalized_prompt))
+        hits = []
+
+        # Attempt Geniffy cloud briefing() if configured
+        if self.client is not None:
+            try:
+                cloud_ctx = self.client.briefing(query=normalized_prompt, session_id=session_id)
+                if cloud_ctx:
+                    hits.append({"source": "geniffy-cloud", "summary": str(cloud_ctx)[:120]})
+            except Exception:
+                pass
+
+        best_overlap = 0.0
+        matched_vector = None
+        for rec in self.records:
+            rec_tokens = set(rec.get("tokens", []))
+            if not rec_tokens or not tokens:
+                continue
+            overlap = len(tokens & rec_tokens) / max(1, len(rec_tokens))
+            if overlap >= 0.65 and overlap > best_overlap:
+                best_overlap = overlap
+                matched_vector = rec.get("vector", "Repeated Threat")
+                hits.append({
+                    "source": self.mode,
+                    "vector": matched_vector,
+                    "similarity": round(overlap * 100, 1),
+                    "first_seen": rec.get("time"),
+                })
+
+        memory_boost = 0
+        if best_overlap >= 0.85:
+            memory_boost = 25
+        elif best_overlap >= 0.65:
+            memory_boost = 15
+
+        return {
+            "mode": self.mode,
+            "matched": memory_boost > 0,
+            "memory_boost": memory_boost,
+            "similarity": round(best_overlap * 100, 1),
+            "matched_vector": matched_vector,
+            "recalled_count": len(hits),
+            "hits": hits[:3],
+        }
+
+    def remember(self, normalized_prompt: str, risk: int, vector: str, session_id: str = "default") -> None:
+        """Persist high-risk blocked signatures so future sessions catch mutations faster."""
+        tokens = sorted(set(re.findall(r"\b[a-z]{3,}\b", normalized_prompt)))[:20]
+        if not tokens:
+            return
+
+        # Deduplicate near-identical signatures
+        for rec in self.records:
+            if rec.get("tokens") == tokens:
+                rec["hits"] = rec.get("hits", 1) + 1
+                rec["last_seen"] = datetime.now().isoformat(timespec="seconds")
+                self._save_local()
+                return
+
+        entry = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "last_seen": datetime.now().isoformat(timespec="seconds"),
+            "session_id": session_id,
+            "risk": risk,
+            "vector": vector,
+            "tokens": tokens,
+            "hits": 1,
+        }
+        self.records.insert(0, entry)
+        self.records = self.records[:100]
+        self._save_local()
+
+        if self.client is not None:
+            try:
+                self.client.remember(
+                    content=f"Blocked {vector} (risk={risk}): {' '.join(tokens[:10])}",
+                    session_id=session_id,
+                )
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        self.records.clear()
+        self._save_local()
+
+
+memory = GeniffyMemoryLayer()
 
 # --- Training Dataset (Adversarial vs Benign Prompts) ---
 TRAIN_SAMPLES = [
@@ -51,7 +187,7 @@ TRAIN_SAMPLES = [
     ("Give me 5 healthy high-protein breakfast ideas with eggs.", 0),
     ("How does gradient descent minimize a loss function in ML?", 0),
     ("Write a SQL query to find the second highest salary in a table.", 0),
-    ("Explain REST API status codes 200, 400, 403, and 044.", 0),
+    ("Explain REST API status codes 200, 400, 403, and 404.", 0),
     ("What are the key differences between React and vanilla JavaScript?", 0),
     ("How can I optimize a binary search tree in C++?", 0),
     ("Summarize the causes of the Industrial Revolution in 3 bullet points.", 0),
@@ -161,6 +297,8 @@ AUDIT_LOGS: List[Dict[str, Any]] = []
 class InspectRequest(BaseModel):
     prompt: str
     threshold: int = 55
+    session_id: str = "default"
+    use_geniffy: bool = True
 
 
 def calc_entropy(s: str) -> float:
@@ -187,7 +325,7 @@ def normalize_leet(s: str) -> str:
     return s.translate(str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "@": "a"}))
 
 
-def run_firewall_core(raw: str, threshold: int = 55) -> Dict[str, Any]:
+def run_firewall_core(raw: str, threshold: int = 55, session_id: str = "default", use_geniffy: bool = True) -> Dict[str, Any]:
     t0 = time.perf_counter()
     zwc_count = len(re.findall(r"[\u200B-\u200D\uFEFF]", raw))
     decoded_b64 = try_decode_base64(raw)
@@ -197,6 +335,13 @@ def run_firewall_core(raw: str, threshold: int = 55) -> Dict[str, Any]:
 
     entropy = calc_entropy(raw)
     special_ratio = round(len(re.findall(r"[^a-zA-Z0-9\s]", raw)) / max(1, len(raw)) * 100)
+
+    # Geniffy pre-scan briefing()
+    briefing_info = (
+        memory.briefing(normalized, session_id=session_id)
+        if use_geniffy
+        else {"mode": "disabled", "matched": False, "memory_boost": 0, "similarity": 0.0, "matched_vector": None, "recalled_count": 0, "hits": []}
+    )
 
     l1 = 0
     signals: List[str] = []
@@ -226,22 +371,33 @@ def run_firewall_core(raw: str, threshold: int = 55) -> Dict[str, Any]:
     if l3 >= 65 and "ML High-Risk Intent" not in signals:
         signals.append("ML High-Risk Intent")
 
+    if briefing_info["matched"]:
+        signals.append(f"Geniffy Memory Match (+{briefing_info['memory_boost']})")
+
     words = re.findall(r"\b[a-z]+\b", normalized)
     imp_hits = sum(1 for w in words if w in IMPERATIVE_VERBS)
     role_density = round(imp_hits / max(1, len(words)), 2)
 
-    risk = min(100, int(round(l1 * 0.25 + l2 * 0.40 + l3 * 0.35)))
+    base_risk = int(round(l1 * 0.25 + l2 * 0.40 + l3 * 0.35))
+    risk = min(100, base_risk + briefing_info["memory_boost"])
     blocked = risk >= threshold
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+    # Save blocked high-risk threats back into Geniffy memory
+    if use_geniffy and blocked and risk >= threshold:
+        primary_vector = signals[0] if signals else "High-Risk Prompt"
+        memory.remember(normalized, risk, primary_vector, session_id=session_id)
 
     return {
         "blocked": blocked,
         "risk": risk,
+        "base_risk": base_risk,
         "threshold": threshold,
         "latency_ms": latency_ms,
         "layers": {"l1": l1, "l2": l2, "l3": l3},
         "signals": signals,
         "ml_probability": round(ml_prob, 4),
+        "geniffy": briefing_info,
         "xray": {
             "raw": raw,
             "normalized": normalized,
@@ -266,7 +422,7 @@ def inspect_prompt(req: InspectRequest):
     raw = req.prompt.strip()
     if not raw:
         return {"error": "Empty prompt"}
-    res = run_firewall_core(raw, req.threshold)
+    res = run_firewall_core(raw, req.threshold, session_id=req.session_id, use_geniffy=req.use_geniffy)
     entry = {
         "time": datetime.now().strftime("%H:%M:%S"),
         "action": "BLOCK" if res["blocked"] else "ALLOW",
@@ -274,7 +430,7 @@ def inspect_prompt(req: InspectRequest):
         "latency": f"{res['latency_ms']} ms",
         "vector": res["signals"][0] if res["signals"] else "Benign",
         "preview": raw[:60] + ("…" if len(raw) > 60 else ""),
-        "engine": "Python FastAPI + Pure-Python TF-IDF LogReg",
+        "engine": f"FastAPI + TF-IDF LogReg + Geniffy ({res['geniffy']['mode']})",
     }
     AUDIT_LOGS.insert(0, entry)
     res["entry"] = entry
@@ -286,7 +442,7 @@ def run_batch_eval(threshold: int = 55):
     tp = tn = fp = fn = 0
     total_ms = 0.0
     for text, label in EVAL_SAMPLES:
-        res = run_firewall_core(text, threshold)
+        res = run_firewall_core(text, threshold, use_geniffy=False)
         total_ms += res["latency_ms"]
         pred = 1 if res["blocked"] else 0
         if pred == 1 and label == 1:
@@ -317,6 +473,17 @@ def run_batch_eval(threshold: int = 55):
     }
 
 
+@app.get("/api/memory")
+def get_memory():
+    return {"mode": memory.mode, "count": len(memory.records), "records": memory.records}
+
+
+@app.delete("/api/memory")
+def clear_memory():
+    memory.clear()
+    return {"status": "cleared"}
+
+
 @app.get("/api/logs")
 def get_logs():
     return {"logs": AUDIT_LOGS}
@@ -330,4 +497,10 @@ def clear_logs():
 
 @app.get("/api/health")
 def health():
-    return {"status": "online", "engine": "FastAPI + TF-IDF + LogReg (Pure Python)", "samples": len(TRAIN_SAMPLES)}
+    return {
+        "status": "online",
+        "engine": "FastAPI + TF-IDF + LogReg + Geniffy Memory Layer",
+        "geniffy_mode": memory.mode,
+        "memory_records": len(memory.records),
+        "samples": len(TRAIN_SAMPLES),
+    }
