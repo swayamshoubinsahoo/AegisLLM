@@ -25,7 +25,7 @@ AegisLLM is a multi-layer, low-latency LLM guardrail firewall that intercepts ad
 * `GET /api/logs` — Returns the session firewall audit log.
 * `DELETE /api/logs` — Clears the audit log.
 * `GET /api/health` — Checks backend status and ML model readiness.
-* ## Persistent Threat Memory (Geniffy Integration)
+## Persistent Threat Memory (Geniffy Integration)
 
 AegisLLM uses **Geniffy** as its persistent memory layer to turn a stateless prompt firewall into an adaptive defense system across sessions:
 
